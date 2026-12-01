@@ -285,14 +285,17 @@ contract JB721Checkpoints is Votes, IJB721Checkpoints {
         if (block.timestamp > expiry) {
             revert VotesExpiredSignature(expiry);
         }
-        address signer = ECDSA.recover(
-            _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))), v, r, s
-        );
+        address signer = ECDSA.recover({
+            hash: _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))),
+            v: v,
+            r: r,
+            s: s
+        });
         if (signer.code.length != 0) {
             revert JB721Checkpoints_CodeAccountCannotUseECDSADelegation({signer: signer});
         }
-        _useCheckedNonce(signer, nonce);
-        _delegate(signer, delegatee);
+        _useCheckedNonce({owner: signer, nonce: nonce});
+        _delegate({account: signer, delegatee: delegatee});
     }
 
     //*********************************************************************//
