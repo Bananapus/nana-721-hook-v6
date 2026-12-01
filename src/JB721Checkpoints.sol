@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
 import {Votes} from "@openzeppelin/contracts/governance/utils/Votes.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
@@ -30,11 +32,23 @@ contract JB721Checkpoints is Votes, IJB721Checkpoints {
     /// @notice Thrown when `initialize` is called on a module whose hook has already been set.
     error JB721Checkpoints_AlreadyInitialized(address hook);
 
+    /// @notice Thrown when `delegateBySig` recovers a signer with deployed code (such as a smart account or an
+    /// EIP-7702 delegated account), blocking secp256k1 `ecrecover` delegation bypasses.
+    error JB721Checkpoints_CodeAccountCannotUseECDSADelegation(address signer);
+
     /// @notice Thrown when the caller tries to backfill a token they do not currently own.
     error JB721Checkpoints_NotOwner(uint256 tokenId, address caller);
 
     /// @notice Thrown when a hook-only function is called by an address other than the module's hook.
     error JB721Checkpoints_Unauthorized(address caller, address hook);
+
+    //*********************************************************************//
+    // ------------------------- private constants ----------------------- //
+    //*********************************************************************//
+
+    /// @notice The EIP-712 typehash matching OpenZeppelin `Votes.DELEGATION_TYPEHASH`.
+    bytes32 private constant _DELEGATION_TYPEHASH =
+        keccak256("Delegation(address delegatee,uint256 nonce,uint256 expiry)");
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -240,6 +254,45 @@ contract JB721Checkpoints is Votes, IJB721Checkpoints {
             // Otherwise apply the one-sided active-tier delta implied by the receiver's delegated status.
             _adjustTotalTierActiveVotes({tierId: tierId, amount: votingUnits, increase: increaseTierActiveVotes});
         }
+    }
+
+    //*********************************************************************//
+    // ----------------------- public transactions ----------------------- //
+    //*********************************************************************//
+
+    /// @notice Delegates voting power from `signer` to `delegatee` using an EIP-712 ECDSA signature.
+    /// @dev Rejects signers with deployed code (`signer.code.length != 0`), including EIP-7702 delegated accounts,
+    /// so post-quantum or smart-account wallets cannot have their voting power delegated via secp256k1 `ecrecover`.
+    /// Accounts with code must call `delegate` directly.
+    /// @param delegatee The address to delegate voting power to.
+    /// @param nonce The signer's current delegation nonce.
+    /// @param expiry The timestamp after which the signature is invalid.
+    /// @param v The recovery ID of the ECDSA signature.
+    /// @param r The `r` component of the ECDSA signature.
+    /// @param s The `s` component of the ECDSA signature.
+    function delegateBySig(
+        address delegatee,
+        uint256 nonce,
+        uint256 expiry,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    )
+        public
+        virtual
+        override(Votes, IVotes)
+    {
+        if (block.timestamp > expiry) {
+            revert VotesExpiredSignature(expiry);
+        }
+        address signer = ECDSA.recover(
+            _hashTypedDataV4(keccak256(abi.encode(_DELEGATION_TYPEHASH, delegatee, nonce, expiry))), v, r, s
+        );
+        if (signer.code.length != 0) {
+            revert JB721Checkpoints_CodeAccountCannotUseECDSADelegation({signer: signer});
+        }
+        _useCheckedNonce(signer, nonce);
+        _delegate(signer, delegatee);
     }
 
     //*********************************************************************//
