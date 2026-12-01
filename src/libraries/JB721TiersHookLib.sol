@@ -37,9 +37,13 @@ library JB721TiersHookLib {
     /// @notice Thrown when funds are left over after minting but overspending is not allowed.
     error JB721TiersHook_Overspending(uint256 leftoverAmount);
 
-    /// @notice Thrown when leftover funds must be routed to the project but it has no primary terminal for the token.
+    /// @notice Thrown when a retried held payout still cannot be delivered to its recipient.
     error JB721TiersHookLib_HeldPayoutStillFailing(bytes32 heldPayoutId, uint256 amount);
+
+    /// @notice Thrown when attempting to retry a held payout that has no held balance.
     error JB721TiersHookLib_NoHeldPayout(bytes32 heldPayoutId);
+
+    /// @notice Thrown when leftover funds must be routed to the project but it has no primary terminal for the token.
     error JB721TiersHookLib_NoTerminalForLeftover(uint256 projectId, address token, uint256 leftoverAmount);
 
     /// @notice Thrown when the per-tier split amounts do not sum to the total amount forwarded by the terminal.
@@ -53,6 +57,14 @@ library JB721TiersHookLib {
 
     /// @notice Thrown when the ERC-20 amount actually received does not match the expected transfer amount.
     error JB721TiersHookLib_TokenTransferAmountMismatch(uint256 expectedAmount, uint256 receivedAmount);
+
+    //*********************************************************************//
+    // ------------------------- private constants ----------------------- //
+    //*********************************************************************//
+
+    /// @notice Maximum bytes copied from a failed beneficiary call's return data when holding a payout.
+    /// @dev Bounds memory expansion so a reverting beneficiary cannot return-bomb the surrounding payment.
+    uint256 private constant _MAX_REVERT_DATA_BYTES = 1024;
 
     //*********************************************************************//
     // ------------------------------- events ---------------------------- //
@@ -262,6 +274,7 @@ library JB721TiersHookLib {
     /// @param tierId The tier whose split group the split belongs to.
     /// @param decimals The decimals of `token`, as emitted in `HoldPayout`.
     /// @param split The held split, as emitted in `HoldPayout`.
+    /// @param caller The address that retried the payout.
     function processHeldPayout(
         mapping(bytes32 heldPayoutId => uint256 amount) storage heldPayoutOf,
         IJBDirectory directory,
@@ -269,7 +282,8 @@ library JB721TiersHookLib {
         address token,
         uint16 tierId,
         uint256 decimals,
-        JBSplit calldata split
+        JBSplit calldata split,
+        address caller
     )
         external
     {
@@ -277,6 +291,16 @@ library JB721TiersHookLib {
         bytes32 heldPayoutId = _heldPayoutIdOf({token: token, groupId: groupId, decimals: decimals, split: split});
         uint256 amount = heldPayoutOf[heldPayoutId];
         if (amount == 0) revert JB721TiersHookLib_NoHeldPayout({heldPayoutId: heldPayoutId});
+
+        // If a held project-split currently has no primary terminal for `token`, fail the retry instead of letting
+        // `_sendToProject` return 0 and silently routing the held payout to the project's leftover balance.
+        if (
+            split.hook == IJBSplitHook(address(0)) && split.projectId != 0
+                && address(directory.primaryTerminalOf({projectId: split.projectId, token: token})) == address(0)
+        ) {
+            revert JB721TiersHookLib_HeldPayoutStillFailing({heldPayoutId: heldPayoutId, amount: amount});
+        }
+
         delete heldPayoutOf[heldPayoutId];
 
         uint256 sent = _sendPayoutToSplit({
@@ -300,7 +324,7 @@ library JB721TiersHookLib {
             split: split,
             amount: amount,
             sent: sent,
-            caller: msg.sender
+            caller: caller
         });
     }
 
@@ -883,11 +907,8 @@ library JB721TiersHookLib {
         // `consumed = amount - postAllowance`. On failure, `succeeded` is `false` and `consumed` stays at
         // its default `0`, which lets the caller route the full `amount` to the project's leftover balance.
         if (succeeded) {
-            // Safe to use `unchecked`: `postAllowance` cannot exceed `amount` because the terminal can
-            // only decrement (via `transferFrom`) the allowance we just set to `amount`.
-            unchecked {
-                consumed = amount - IERC20(token).allowance({owner: address(this), spender: address(terminal)});
-            }
+            // Checked subtraction guards against non-standard tokens returning a post-call allowance above `amount`.
+            consumed = amount - IERC20(token).allowance({owner: address(this), spender: address(terminal)});
         }
 
         // Unconditionally revoke any remaining allowance. This is the load-bearing safety step — without
@@ -952,11 +973,8 @@ library JB721TiersHookLib {
         // `consumed = amount - postAllowance`. On failure, `succeeded` is `false` and `consumed` stays at
         // its default `0`, which lets the caller route the full `amount` to the project's leftover balance.
         if (succeeded) {
-            // Safe to use `unchecked`: `postAllowance` cannot exceed `amount` because the terminal can
-            // only decrement (via `transferFrom`) the allowance we just set to `amount`.
-            unchecked {
-                consumed = amount - IERC20(token).allowance({owner: address(this), spender: address(terminal)});
-            }
+            // Checked subtraction guards against non-standard tokens returning a post-call allowance above `amount`.
+            consumed = amount - IERC20(token).allowance({owner: address(this), spender: address(terminal)});
         }
 
         // Unconditionally revoke any remaining allowance. This is the load-bearing safety step — without
@@ -1008,23 +1026,20 @@ library JB721TiersHookLib {
                 // `_sendPayoutToSplit` returns the actual amount that left this contract (0 on full failure,
                 // a partial value when a split hook pulled some but not all of its allowance, or `payoutAmount`
                 // on full success). Add the unsent portion to `amount` so it routes to the project's balance
-                // after the loop. The subtraction is safe — the function invariantly returns at most
-                // `payoutAmount` (allowance bounded for ERC-20, value bounded for ETH, else all-or-nothing).
-                unchecked {
-                    amount += payoutAmount
-                        - _sendPayoutToSplit({
-                            heldPayoutOf: heldPayoutOf,
-                            directory: directory,
-                            context: JBSplitHookContext({
-                                token: token,
-                                amount: payoutAmount,
-                                decimals: decimals,
-                                projectId: projectId,
-                                groupId: groupId,
-                                split: tierSplits[j]
-                            })
-                        });
-                }
+                // after the loop. Checked subtraction guards against any unexpected over-consumption.
+                amount += payoutAmount
+                    - _sendPayoutToSplit({
+                        heldPayoutOf: heldPayoutOf,
+                        directory: directory,
+                        context: JBSplitHookContext({
+                            token: token,
+                            amount: payoutAmount,
+                            decimals: decimals,
+                            projectId: projectId,
+                            groupId: groupId,
+                            split: tierSplits[j]
+                        })
+                    });
             }
             unchecked {
                 leftoverPercentage -= tierSplits[j].percent;
@@ -1145,7 +1160,8 @@ library JB721TiersHookLib {
             catch (bytes memory reason) {
                 return _hold({heldPayoutOf: heldPayoutOf, context: context, reason: reason});
             }
-            return ethBefore - address(this).balance;
+            uint256 ethAfter = address(this).balance;
+            return ethAfter < ethBefore ? ethBefore - ethAfter : 0;
         }
 
         // ERC20: grant the hook an allowance, call it, revoke any unconsumed allowance and report the amount
@@ -1160,7 +1176,8 @@ library JB721TiersHookLib {
             return _hold({heldPayoutOf: heldPayoutOf, context: context, reason: reason});
         }
         SafeERC20.forceApprove({token: token, spender: address(hook), value: 0});
-        return balanceBefore - token.balanceOf(address(this));
+        uint256 balanceAfter = token.balanceOf(address(this));
+        return balanceAfter < balanceBefore ? balanceBefore - balanceAfter : 0;
     }
 
     /// @notice Sends a split's payout to another project's primary terminal.
@@ -1217,20 +1234,55 @@ library JB721TiersHookLib {
         private
         returns (uint256)
     {
+        address beneficiary = context.split.beneficiary;
+        uint256 amount = context.amount;
         bool success;
         bytes memory returndata;
         if (context.token == JBConstants.NATIVE_TOKEN) {
-            (success, returndata) = context.split.beneficiary.call{value: context.amount}("");
+            assembly ("memory-safe") {
+                success := call(gas(), beneficiary, amount, 0, 0, 0, 0)
+                if iszero(success) {
+                    let copySize := returndatasize()
+                    if gt(copySize, _MAX_REVERT_DATA_BYTES) { copySize := _MAX_REVERT_DATA_BYTES }
+                    returndata := mload(0x40)
+                    mstore(returndata, copySize)
+                    returndatacopy(add(returndata, 0x20), 0, copySize)
+                    mstore(0x40, and(add(add(returndata, 0x20), add(copySize, 0x1f)), not(0x1f)))
+                }
+            }
         } else {
             // Same low-level call + returndata check as SafeERC20.safeTransfer, holding instead of reverting so
-            // non-standard tokens (e.g. USDT) that return void still work and a rejected transfer does not brick the
-            // whole payment.
-            (success, returndata) =
-                context.token.call(abi.encodeCall(IERC20.transfer, (context.split.beneficiary, context.amount)));
-            if (success && returndata.length != 0 && !abi.decode(returndata, (bool))) success = false;
+            // non-standard tokens (e.g. USDT) that return void still work and malformed return data or a rejected
+            // transfer falls into `_hold` without bricking the surrounding payment.
+            bytes memory callData = abi.encodeCall(IERC20.transfer, (beneficiary, amount));
+            address token = context.token;
+            assembly ("memory-safe") {
+                success := call(gas(), token, 0, add(callData, 0x20), mload(callData), 0x00, 0x20)
+                let rsize := returndatasize()
+                if success {
+                    switch rsize
+                    case 0 {
+                        if iszero(extcodesize(token)) { success := 0 }
+                    }
+                    case 0x20 {
+                        if iszero(eq(mload(0x00), 1)) { success := 0 }
+                    }
+                    default {
+                        success := 0
+                    }
+                }
+                if iszero(success) {
+                    let copySize := rsize
+                    if gt(copySize, _MAX_REVERT_DATA_BYTES) { copySize := _MAX_REVERT_DATA_BYTES }
+                    returndata := mload(0x40)
+                    mstore(returndata, copySize)
+                    returndatacopy(add(returndata, 0x20), 0, copySize)
+                    mstore(0x40, and(add(add(returndata, 0x20), add(copySize, 0x1f)), not(0x1f)))
+                }
+            }
         }
         if (!success) return _hold({heldPayoutOf: heldPayoutOf, context: context, reason: returndata});
-        return context.amount;
+        return amount;
     }
 
     /// @notice Sends native ETH to a project's terminal, by `addToBalanceOf` or `pay` as the split prefers.
