@@ -443,15 +443,16 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
         override
         nonReentrant
     {
-        _processHeldPayoutOf(token, tierId, decimals, split);
+        _processHeldPayoutOf(token, tierId, decimals, split, _msgSender());
     }
 
     /// @notice Retries several held tier split payouts in one call.
     /// @dev Each entry follows `processHeldPayoutOf` exactly; one recipient that still fails reverts the whole call.
     /// @param payouts The held payouts, as emitted in `HoldPayout`.
-    function processHeldPayoutsOf(JB721HeldPayout[] calldata payouts) external override {
+    function processHeldPayoutsOf(JB721HeldPayout[] calldata payouts) external override nonReentrant {
+        address caller = _msgSender();
         for (uint256 i; i < payouts.length;) {
-            _processHeldPayoutOf(payouts[i].token, payouts[i].tierId, payouts[i].decimals, payouts[i].split);
+            _processHeldPayoutOf(payouts[i].token, payouts[i].tierId, payouts[i].decimals, payouts[i].split, caller);
             unchecked {
                 ++i;
             }
@@ -459,7 +460,15 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
     }
 
     /// @notice Retries one held tier split payout. See `processHeldPayoutOf`.
-    function _processHeldPayoutOf(address token, uint16 tierId, uint256 decimals, JBSplit calldata split) internal {
+    function _processHeldPayoutOf(
+        address token,
+        uint16 tierId,
+        uint256 decimals,
+        JBSplit calldata split,
+        address caller
+    )
+        internal
+    {
         JB721TiersHookLib.processHeldPayout({
             heldPayoutOf: heldPayoutOf,
             directory: DIRECTORY,
@@ -468,7 +477,7 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
             tierId: tierId,
             decimals: decimals,
             split: split,
-            caller: _msgSender()
+            caller: caller
         });
     }
 
