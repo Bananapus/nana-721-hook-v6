@@ -443,7 +443,7 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
         override
         nonReentrant
     {
-        _processHeldPayoutOf(token, tierId, decimals, split, _msgSender());
+        _processHeldPayoutOf({token: token, tierId: tierId, decimals: decimals, split: split, caller: _msgSender()});
     }
 
     /// @notice Retries several held tier split payouts in one call.
@@ -452,7 +452,13 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
     function processHeldPayoutsOf(JB721HeldPayout[] calldata payouts) external override nonReentrant {
         address caller = _msgSender();
         for (uint256 i; i < payouts.length;) {
-            _processHeldPayoutOf(payouts[i].token, payouts[i].tierId, payouts[i].decimals, payouts[i].split, caller);
+            _processHeldPayoutOf({
+                token: payouts[i].token,
+                tierId: payouts[i].tierId,
+                decimals: payouts[i].decimals,
+                split: payouts[i].split,
+                caller: caller
+            });
             unchecked {
                 ++i;
             }
