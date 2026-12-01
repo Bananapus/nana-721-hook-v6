@@ -1260,15 +1260,11 @@ library JB721TiersHookLib {
                 success := call(gas(), token, 0, add(callData, 0x20), mload(callData), 0x00, 0x20)
                 let rsize := returndatasize()
                 if success {
-                    switch rsize
-                    case 0 {
+                    if iszero(rsize) {
                         if iszero(extcodesize(token)) { success := 0 }
                     }
-                    case 0x20 {
-                        if iszero(eq(mload(0x00), 1)) { success := 0 }
-                    }
-                    default {
-                        success := 0
+                    if rsize {
+                        if or(lt(rsize, 0x20), iszero(eq(mload(0x00), 1))) { success := 0 }
                     }
                 }
                 if iszero(success) {

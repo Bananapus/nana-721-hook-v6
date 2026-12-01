@@ -730,7 +730,7 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
     /// the payer's existing credits are NOT applied to the mint. Only the beneficiary's credits are combined with
     /// the incoming payment value. Leftover funds after minting are stored as credits for the beneficiary.
     /// @param context Payment context provided by the terminal after it has recorded the payment in the terminal store.
-    function _processPayment(JBAfterPayRecordedContext calldata context) internal virtual override nonReentrant {
+    function _processPayment(JBAfterPayRecordedContext calldata context) internal virtual override {
         // Normalize the payment value based on the pricing context.
         bool valid;
         uint256 value;
@@ -760,23 +760,46 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, 
             value: value, payer: payer, payerMetadata: context.payerMetadata, beneficiary: beneficiary
         });
 
-        // Distribute any forwarded funds to tier split groups.
+        // Distribute any forwarded funds to tier split groups under the split-custody reentrancy lock. Payments that do
+        // not forward split funds (such as a same-project tier split paying back into this project) bypass the lock.
         if (context.forwardedAmount.value != 0) {
             if (splitData.length == 0) {
                 revert JB721TiersHook_MissingSplitMetadata();
             }
 
-            JB721TiersHookLib.distributeAll({
-                heldPayoutOf: heldPayoutOf,
-                directory: DIRECTORY,
-                splits: SPLITS,
-                projectId: projectId,
+            _distributeAll({
                 token: context.forwardedAmount.token,
                 amount: context.forwardedAmount.value,
                 decimals: context.forwardedAmount.decimals,
                 encodedSplitData: splitData
             });
         }
+    }
+
+    /// @notice Distribute forwarded split funds under the reentrancy lock protecting `heldPayoutOf` custody deltas.
+    /// @param token The token being distributed.
+    /// @param amount The forwarded amount to distribute.
+    /// @param decimals The decimals of `token`.
+    /// @param encodedSplitData The encoded tier split distribution payload.
+    function _distributeAll(
+        address token,
+        uint256 amount,
+        uint256 decimals,
+        bytes memory encodedSplitData
+    )
+        internal
+        nonReentrant
+    {
+        JB721TiersHookLib.distributeAll({
+            heldPayoutOf: heldPayoutOf,
+            directory: DIRECTORY,
+            splits: SPLITS,
+            projectId: projectId,
+            token: token,
+            amount: amount,
+            decimals: decimals,
+            encodedSplitData: encodedSplitData
+        });
     }
 
     /// @notice Emit the `SetTokenUriResolver` event and persist the new resolver in the store. Pass `address(0)` to
