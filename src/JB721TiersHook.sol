@@ -12,10 +12,12 @@ import {JBAfterPayRecordedContext} from "@bananapus/core-v6/src/structs/JBAfterP
 import {JBBeforePayRecordedContext} from "@bananapus/core-v6/src/structs/JBBeforePayRecordedContext.sol";
 import {JBPayHookSpecification} from "@bananapus/core-v6/src/structs/JBPayHookSpecification.sol";
 import {JBRuleset} from "@bananapus/core-v6/src/structs/JBRuleset.sol";
+import {JBSplit} from "@bananapus/core-v6/src/structs/JBSplit.sol";
 import {JBOwnable} from "@bananapus/ownable-v6/src/JBOwnable.sol";
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {Context} from "@openzeppelin/contracts/utils/Context.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {JB721Hook} from "./abstract/JB721Hook.sol";
 import {IJB721Checkpoints} from "./interfaces/IJB721Checkpoints.sol";
@@ -36,7 +38,7 @@ import {JB721TiersSetDiscountPercentConfig} from "./structs/JB721TiersSetDiscoun
 /// the project is paid, the hook may mint NFTs to the payer, depending on the hook's setup, the amount paid, and
 /// information specified by the payer. The project's owner can enable NFT cash outs through this hook, allowing
 /// holders to burn their NFTs to reclaim funds from the project (in proportion to the NFT's price).
-contract JB721TiersHook is JBOwnable, ERC2771Context, JB721Hook, IJB721TiersHook {
+contract JB721TiersHook is JBOwnable, ERC2771Context, ReentrancyGuardTransient, JB721Hook, IJB721TiersHook {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
@@ -102,6 +104,13 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, JB721Hook, IJB721TiersHook
     /// @custom:param addr The address to get the NFT credits balance of.
     /// @return The amount of credits the address has.
     mapping(address addr => uint256) public override payCreditsOf;
+
+    /// @notice Tier split payouts whose recipient could not take them, held here until a retry succeeds.
+    /// @dev Keyed by `keccak256(abi.encode(token, groupId, decimals, split))`, all emitted in `HoldPayout`. Anyone can
+    /// retry with `processHeldPayoutOf`. A failed split is never routed to the project's own balance, so the gas a
+    /// payer picks cannot change who the money belongs to.
+    /// @custom:param heldPayoutId The held payout's key.
+    mapping(bytes32 heldPayoutId => uint256 amount) public override heldPayoutOf;
 
     //*********************************************************************//
     // --------------------- internal stored properties ------------------ //
@@ -418,6 +427,33 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, JB721Hook, IJB721TiersHook
         }
     }
 
+    /// @notice Retries a held tier split payout. Reverts if the recipient still cannot take it.
+    /// @param token The token of the payout.
+    /// @param tierId The tier whose split group the split belongs to.
+    /// @param decimals The decimals of `token`, as emitted in `HoldPayout`.
+    /// @param split The held split, as emitted in `HoldPayout`.
+    function processHeldPayoutOf(
+        address token,
+        uint16 tierId,
+        uint256 decimals,
+        JBSplit calldata split
+    )
+        external
+        override
+        nonReentrant
+    {
+        JB721TiersHookLib.processHeldPayout({
+            heldPayoutOf: heldPayoutOf,
+            directory: DIRECTORY,
+            projectId: projectId,
+            token: token,
+            tierId: tierId,
+            decimals: decimals,
+            split: split,
+            caller: _msgSender()
+        });
+    }
+
     /// @notice Set a discount on a tier's price. Discounts reduce the price payers must pay, but don't affect the
     /// NFT's cash-out weight (which always uses the original price). The tier must have `cannotIncreaseDiscountPercent`
     /// set appropriately.
@@ -724,23 +760,46 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, JB721Hook, IJB721TiersHook
             value: value, payer: payer, payerMetadata: context.payerMetadata, beneficiary: beneficiary
         });
 
-        // Distribute any forwarded funds to tier split groups.
+        // Distribute any forwarded funds to tier split groups under the split-custody reentrancy lock. Payments that do
+        // not forward split funds (such as a same-project tier split paying back into this project) bypass the lock.
         if (context.forwardedAmount.value != 0) {
             if (splitData.length == 0) {
                 revert JB721TiersHook_MissingSplitMetadata();
             }
 
-            JB721TiersHookLib.distributeAll({
-                directory: DIRECTORY,
-                splits: SPLITS,
-                projectId: projectId,
-                hookAddress: address(this),
+            _distributeAll({
                 token: context.forwardedAmount.token,
                 amount: context.forwardedAmount.value,
                 decimals: context.forwardedAmount.decimals,
                 encodedSplitData: splitData
             });
         }
+    }
+
+    /// @notice Distribute forwarded split funds under the reentrancy lock protecting `heldPayoutOf` custody deltas.
+    /// @param token The token being distributed.
+    /// @param amount The forwarded amount to distribute.
+    /// @param decimals The decimals of `token`.
+    /// @param encodedSplitData The encoded tier split distribution payload.
+    function _distributeAll(
+        address token,
+        uint256 amount,
+        uint256 decimals,
+        bytes memory encodedSplitData
+    )
+        internal
+        nonReentrant
+    {
+        JB721TiersHookLib.distributeAll({
+            heldPayoutOf: heldPayoutOf,
+            directory: DIRECTORY,
+            splits: SPLITS,
+            projectId: projectId,
+            token: token,
+            amount: amount,
+            decimals: decimals,
+            encodedSplitData: encodedSplitData
+        });
     }
 
     /// @notice Emit the `SetTokenUriResolver` event and persist the new resolver in the store. Pass `address(0)` to
