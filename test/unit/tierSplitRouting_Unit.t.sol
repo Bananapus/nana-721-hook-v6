@@ -735,11 +735,72 @@ contract Test_TierSplitRouting is UnitTestSetup {
 
         JBAfterPayRecordedContext memory payContext = _buildERC20PayContext(testHook, tierIds, address(token), 100, 50);
 
+        // The split's own beneficiary receives the target project's tokens.
+        vm.expectCall(
+            address(targetTerminal),
+            abi.encodeCall(IJBTerminal.pay, (targetProjectId, address(token), 50, alice, 0, "", ""))
+        );
+
         vm.prank(mockTerminalAddress);
         testHook.afterPayRecordedWith(payContext);
 
         // Same allowance-delta consumption guarantees for `pay`.
         assertEq(token.allowance(address(testHook), address(targetTerminal)), 0, "allowance must be cleared");
+        assertEq(token.balanceOf(address(targetTerminal)), 50, "target terminal received full split");
+        assertEq(testHook.balanceOf(beneficiary), 1);
+    }
+
+    function test_afterPayRecorded_erc20_splitToProject_pay_noBeneficiary_paysNftBeneficiary() public {
+        (JB721TiersHook testHook, uint256[] memory tierIds, MockERC20 token) = _setupERC20TierSplit();
+
+        uint256 targetProjectId = 99;
+        MockPullingTerminal targetTerminal = new MockPullingTerminal();
+
+        // Mock splits: 100% to target project via `pay`, with no beneficiary of its own.
+        JBSplit[] memory splits = new JBSplit[](1);
+        splits[0] = JBSplit({
+            percent: uint32(JBConstants.SPLITS_TOTAL_PERCENT),
+            // forge-lint: disable-next-line(unsafe-typecast)
+            projectId: uint56(targetProjectId),
+            beneficiary: payable(address(0)),
+            preferAddToBalance: false,
+            lockedUntil: 0,
+            hook: IJBSplitHook(address(0))
+        });
+
+        uint256 groupId = uint256(uint160(address(testHook))) | (uint256(tierIds[0]) << 160);
+        mockAndExpect(
+            mockJBSplits, abi.encodeWithSelector(IJBSplits.splitsOf.selector, projectId, 0, groupId), abi.encode(splits)
+        );
+        mockAndExpect(
+            address(mockJBDirectory),
+            abi.encodeWithSelector(IJBDirectory.primaryTerminalOf.selector, targetProjectId, address(token)),
+            abi.encode(address(targetTerminal))
+        );
+
+        token.mint(mockTerminalAddress, 100);
+        vm.prank(mockTerminalAddress);
+        token.approve(address(testHook), 50);
+
+        // Payer and NFT beneficiary differ, so the test shows which one the split pays.
+        address payer = makeAddr("payer");
+        JBAfterPayRecordedContext memory payContext = _buildERC20PayContext(testHook, tierIds, address(token), 100, 50);
+        uint16[] memory splitTierIds = new uint16[](1);
+        splitTierIds[0] = uint16(tierIds[0]);
+        uint256[] memory splitAmounts = new uint256[](1);
+        splitAmounts[0] = 50;
+        payContext.payer = payer;
+        payContext.hookMetadata = abi.encode(beneficiary, payer, abi.encode(splitTierIds, splitAmounts));
+
+        // The NFT beneficiary receives the target project's tokens.
+        vm.expectCall(
+            address(targetTerminal),
+            abi.encodeCall(IJBTerminal.pay, (targetProjectId, address(token), 50, beneficiary, 0, "", ""))
+        );
+
+        vm.prank(mockTerminalAddress);
+        testHook.afterPayRecordedWith(payContext);
+
         assertEq(token.balanceOf(address(targetTerminal)), 50, "target terminal received full split");
         assertEq(testHook.balanceOf(beneficiary), 1);
     }
