@@ -734,11 +734,11 @@ contract JB721TiersHook is JBOwnable, ERC2771Context, JB721Hook, IJB721TiersHook
                 directory: DIRECTORY,
                 splits: SPLITS,
                 projectId: projectId,
-                hookAddress: address(this),
                 token: context.forwardedAmount.token,
                 amount: context.forwardedAmount.value,
                 decimals: context.forwardedAmount.decimals,
-                encodedSplitData: splitData
+                encodedSplitData: splitData,
+                nftBeneficiary: beneficiary
             });
         }
     }

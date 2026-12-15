@@ -142,23 +142,25 @@ library JB721TiersHookLib {
 
     /// @notice Pulls ERC-20 tokens from the terminal (if needed) and distributes forwarded funds to tier splits.
     /// @dev For ERC-20 tokens, pulls from the terminal using the allowance it granted via _beforeTransferTo.
+    /// Called via DELEGATECALL from the hook; uses address(this) as the hook address for split group IDs.
     /// @param directory The directory to look up terminals.
     /// @param splits The splits contract to read tier split groups from.
     /// @param projectId The project ID of the hook.
-    /// @param hookAddress The hook address (for computing split group IDs).
     /// @param token The token to distribute.
     /// @param amount The total amount to distribute.
     /// @param decimals The token decimals.
     /// @param encodedSplitData The encoded per-tier breakdown from hookMetadata.
+    /// @param nftBeneficiary The address receiving the NFTs, used as the `pay` beneficiary for project splits that
+    /// have no beneficiary of their own.
     function distributeAll(
         IJBDirectory directory,
         IJBSplits splits,
         uint256 projectId,
-        address hookAddress,
         address token,
         uint256 amount,
         uint256 decimals,
-        bytes calldata encodedSplitData
+        bytes calldata encodedSplitData,
+        address nftBeneficiary
     )
         external
     {
@@ -204,10 +206,12 @@ library JB721TiersHookLib {
                 }
                 continue;
             }
-            uint256 groupId = uint256(uint160(hookAddress)) | (uint256(tierIds[i]) << 160);
+            uint256 groupId = uint256(uint160(address(this))) | (uint256(tierIds[i]) << 160);
             _distributeSingleSplit({
                 directory: directory,
-                splitsContract: splits,
+                tierSplits: _tierSplitsOf({
+                    splits: splits, projectId: projectId, groupId: groupId, nftBeneficiary: nftBeneficiary
+                }),
                 projectId: projectId,
                 token: token,
                 groupId: groupId,
@@ -889,6 +893,37 @@ library JB721TiersHookLib {
         SafeERC20.forceApprove({token: IERC20(token), spender: address(terminal), value: 0});
     }
 
+    /// @notice Reads a tier's split group. A split that pays a project without a beneficiary of its own gets
+    /// `nftBeneficiary` filled in, so that project's tokens go to whoever receives the NFT, matching how core payouts
+    /// fall back to the caller.
+    /// @param splits The splits contract to read the tier's split group from.
+    /// @param projectId The project ID of the hook.
+    /// @param groupId The split group ID identifying the tier.
+    /// @param nftBeneficiary The address receiving the NFTs.
+    /// @return tierSplits The tier's splits, with empty `pay` beneficiaries filled in (memory only).
+    function _tierSplitsOf(
+        IJBSplits splits,
+        uint256 projectId,
+        uint256 groupId,
+        address nftBeneficiary
+    )
+        private
+        view
+        returns (JBSplit[] memory tierSplits)
+    {
+        tierSplits = splits.splitsOf({projectId: projectId, rulesetId: 0, groupId: groupId});
+        for (uint256 i; i < tierSplits.length;) {
+            JBSplit memory split = tierSplits[i];
+            if (
+                split.beneficiary == address(0) && split.projectId != 0 && !split.preferAddToBalance
+                    && split.hook == IJBSplitHook(address(0))
+            ) split.beneficiary = payable(nftBeneficiary);
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
     /// @notice Distributes funds for a single tier's split group.
     /// @dev `_sendPayoutToSplit` returns the actual amount that left this contract — `payoutAmount` on full
     /// success, `0` when the split fully fails (revert or missing recipient), or a partial value when an ERC-20
@@ -897,7 +932,7 @@ library JB721TiersHookLib {
     /// reverts and the token is native ETH, the unsent ETH is stuck in this contract with no recovery path.
     /// For ERC-20 the approval is reset on `addToBalanceOf` failure so the terminal cannot pull later.
     /// @param directory The directory used to resolve the primary terminal for the leftover fallback.
-    /// @param splitsContract The splits contract used to look up the tier's split group.
+    /// @param tierSplits The tier's split group, as returned by `_tierSplitsOf`.
     /// @param projectId The project ID whose primary terminal receives the leftover.
     /// @param token The token being distributed. Use `JBConstants.NATIVE_TOKEN` for ETH.
     /// @param groupId The split group ID identifying the tier whose splits to read.
@@ -905,7 +940,7 @@ library JB721TiersHookLib {
     /// @param decimals The decimals of `token`, forwarded into each split hook context.
     function _distributeSingleSplit(
         IJBDirectory directory,
-        IJBSplits splitsContract,
+        JBSplit[] memory tierSplits,
         uint256 projectId,
         address token,
         uint256 groupId,
@@ -914,8 +949,6 @@ library JB721TiersHookLib {
     )
         private
     {
-        JBSplit[] memory tierSplits = splitsContract.splitsOf({projectId: projectId, rulesetId: 0, groupId: groupId});
-
         bool isNativeToken = token == JBConstants.NATIVE_TOKEN;
         uint256 leftoverPercentage = JBConstants.SPLITS_TOTAL_PERCENT;
         uint256 leftoverAmount = amount;
@@ -996,7 +1029,8 @@ library JB721TiersHookLib {
 
     /// @notice Sends a payout to a single split recipient.
     /// @dev Recipient resolution order: (1) `split.hook` if set; (2) `split.projectId` (uses
-    /// `split.preferAddToBalance` to choose between `addToBalanceOf` and `pay` on the primary terminal);
+    /// `split.preferAddToBalance` to choose between `addToBalanceOf` and `pay` on the primary terminal; a `pay` split
+    /// without a beneficiary arrives here with the NFT beneficiary filled in by `_distributeSingleSplit`);
     /// (3) `split.beneficiary` for a direct transfer. All-or-nothing for terminal and beneficiary paths;
     /// the split-hook path supports partial pulls via allowance for ERC-20 and balance-delta for ETH.
     /// @param directory The directory used to resolve the primary terminal when the split targets a project.
